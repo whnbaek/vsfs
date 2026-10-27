@@ -1,0 +1,7 @@
+-std=c11
+-D_GNU_SOURCE
+-pthread
+-Ivsfs
+-Iharness/disk
+-Iharness/kernel
+-Iharness/tools
