@@ -77,6 +77,16 @@ void fsctl_stats(struct vdisk_stats *out);
 int fsctl_gate_arm(const char *name, uint32_t fblock);
 
 /**
+ * @brief Arms a gate on the lowest free data block, the one alloc_block() hands out next: the
+ *        request it stalls is the zero fill of that block. The same precondition holds, for the
+ *        data bitmap too.
+ * @return The gate id. On failure -1 with errno: ENXIO when nothing is mounted; EIO when the
+ *         superblock is not valid; ENOSPC when no data block is free or all VDISK_MAX_GATES gates
+ *         are armed.
+ */
+int fsctl_gate_arm_next_block(void);
+
+/**
  * @brief Waits until a request has stalled at a gate.
  *
  * @param gate        A gate id from fsctl_gate_arm().

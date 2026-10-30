@@ -9,7 +9,7 @@ usage: ./grade.py [OPTIONS] [NAME_SUBSTR...]
 
   --list              print every selected test with its points, repetitions and time limits and
                       the exact command of each repetition, then exit
-  --jobs N            run N tests at a time (default: min(4, cpu count))
+  --jobs N            run N tests at a time (default: min(4, CPUs this process may use))
   --bin-prefix P      use the binaries already built in P/, P-memcheck/, P-tsan/ instead of
                       build/, build-memcheck/, build-tsan/; neither the rule check nor a build runs
   --keep              save the disk of every flow repetition that fails and got past its run
@@ -18,11 +18,15 @@ usage: ./grade.py [OPTIONS] [NAME_SUBSTR...]
 
 A test leaves its output in logs/<test>.log. Every test runs in its own process group and is
 killed when its time limit expires. Every test of C and D runs three times: seed 1 plain, seed 2
-under TSan and seed 3 under valgrind's memcheck; --list and the test's log show the exact command
-of each. A repetition whose checker cannot be built or started on this machine (memcheck needs
-valgrind, TSan its runtime) fails its test; the lab machines have both.
+under TSan and seed 3 under valgrind's memcheck; B_enospc_blocks and B_enospc_inodes run twice,
+plain and under memcheck; --list and the test's log show the exact command of each. A
+repetition whose checker cannot be built or started on this machine (memcheck needs valgrind, TSan
+its runtime) fails its test; the lab machines have both.
 """
 
+import io
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -57,11 +61,13 @@ FLAVOUR_ENV = dict((f, e) for f, _, _, e in FLAVOURS)
 # phase it forks. valgrind's exit status does not reflect its findings, so each finding is bracketed
 # by markers; a definite leak is a finding, memory still reachable at exit is not.
 MEMCHECK_MARK = "VSFS-MEMCHECK-BEGIN"
+MEMCHECK_END = "VSFS-MEMCHECK-END"
 MODULE_WRAPPER = {
     "memcheck": [
         "valgrind",
         "--tool=memcheck",
-        "--error-markers=%s,VSFS-MEMCHECK-END" % MEMCHECK_MARK,
+        "--vgdb=no",
+        "--error-markers=%s,%s" % (MEMCHECK_MARK, MEMCHECK_END),
         "--leak-check=full",
         "--show-leak-kinds=definite",
         "--errors-for-leak-kinds=definite",
@@ -71,6 +77,10 @@ MODULE_WRAPPER = {
 # A phase killed by SIGILL executed a trap; the memcheck build compiles its checks for undefined
 # behaviour into traps.
 TRAP_REPORT = "killed by SIGILL (a trap, such as a failed undefined-behaviour check)"
+# TSan ends a process that reported with this status, also when the report's text was lost (a
+# closed stderr).
+TSAN_EXITCODE = 66
+TSAN_EXIT_REPORT = "exited %d, ThreadSanitizer's status after a report" % TSAN_EXITCODE
 SANITIZER_RE = re.compile(
     "|".join(["ThreadSanitizer", re.escape(MEMCHECK_MARK), re.escape(TRAP_REPORT)])
 )
@@ -78,7 +88,7 @@ SANITIZER_RE = re.compile(
 UNIT_TIMEOUT = 60
 
 # Settings an option can change.
-jobs = min(4, os.cpu_count() or 1)
+jobs = min(4, len(os.sched_getaffinity(0)))  # the CPUs this process may run on
 bin_prefix = "build"
 keep_images = False
 image_dir = None  # where --keep saves the disk images of failed repetitions
@@ -166,7 +176,7 @@ def add_unit(binary, functions):
 # the 25 split in proportion to the number of tests each binary lists, so that every unit test is
 # worth the same; they must be updated with the binaries' test lists. A binary whose listing fails
 # is represented by one failing placeholder carrying all of its points, so the total is fixed.
-UNIT_POINTS = [("test_inode", 25.0 * 12 / 29), ("test_fs", 25.0 * 17 / 29)]
+UNIT_POINTS = [("test_inode", 25.0 * 12 / 31), ("test_fs", 25.0 * 19 / 31)]
 
 
 def run_unlisted(name, c):
@@ -239,6 +249,9 @@ def child_env(flavour="plain", extra=None):
     env.update(FLAVOUR_ENV[flavour])
     env.pop("VALGRIND_OPTS", None)
     env.pop("VSFS_GRACE_FACTOR", None)
+    tmp = env.get("TMPDIR")
+    if tmp is not None and not os.access(tmp, os.W_OK | os.X_OK):
+        env.pop("TMPDIR")  # valgrind and TSan fail to start with an unusable one
     env.pop(RUN_MARKER, None)
     if run_id:
         env[RUN_MARKER] = run_id
@@ -256,25 +269,120 @@ def kill_group(pid):
 
 class Capture:
     """Reads one pipe to EOF on a thread. EOF arrives only when every process holding the pipe has
-    exited."""
+    exited. Output past HEAD_MAX + TAIL_MAX bytes loses its middle, except the summary lines, the
+    failed checks of a unit test and the lines of each checker report, which are always kept; each
+    cut leaves a marker."""
+
+    HEAD_MAX = 1 << 18  # bytes of output kept from the start
+    TAIL_MAX = 1 << 20  # bytes of the rest kept from the end
+    PIECE = 1 << 16  # a longer line is handled in pieces; adjacent lines share items up to this
+    CARRY = 256  # bytes of a cut line held back for its next piece; longer than any report marker
+    REPORT_RE = re.compile(SANITIZER_RE.pattern.encode())
+    REPORT_LINES = 80  # lines kept from the start of a checker report (own_frames reads as many)
+    CHECK_FAILED = b": CHECK failed: "  # a unit test's failed check, kept as a summary line is
 
     def __init__(self, stream):
         self.stream = stream
-        self.chunks = []
+        self.tag = SUMMARY_TAG.encode()
+        self.lock = threading.Lock()  # items, against data() while the thread still reads
+        # [kind, bytes] in order: "K" kept line, "H" head, "L" droppable, "G" gap (a byte count).
+        self.items = []
+        self.loose = 0  # bytes of "L" items
+        self.head_left = self.HEAD_MAX
+        self.report_left = 0
         self.thread = threading.Thread(target=self._run)
         self.thread.daemon = True
         self.thread.start()
 
     def _run(self):
+        nl_tag = b"\n" + self.tag
+        pending = b""
         while True:
             data = self.stream.read1(65536)
             if not data:
                 break
-            self.chunks.append(data)
+            pending += data
+            end = pending.rfind(b"\n") + 1
+            if end:
+                whole, pending = pending[:end], pending[end:]
+                if (
+                    self.report_left == 0
+                    and not whole.startswith(self.tag)
+                    and nl_tag not in whole
+                    and self.CHECK_FAILED not in whole
+                    and not self.REPORT_RE.search(whole)
+                ):
+                    self._add(whole, False)
+                else:
+                    for line in whole[:-1].split(b"\n"):
+                        self._add(line + b"\n", None)
+            if len(pending) > self.PIECE:
+                # A marker may span the cut, so the search covers the bytes held back too.
+                cut = len(pending) - self.CARRY
+                # A failed check is matched within one piece: never cut through one.
+                i = pending.find(self.CHECK_FAILED, cut - len(self.CHECK_FAILED) + 1,
+                                 cut + len(self.CHECK_FAILED) - 1)
+                if 0 <= i < cut:
+                    cut = i
+                self._add(pending[:cut], self.REPORT_RE.search(pending) is not None)
+                pending = pending[cut:]
+        if pending:
+            self._add(pending, None)
+
+    def _add(self, piece, report):
+        """report: whether piece holds the start of a checker report; None: search piece."""
+        if report is None:
+            report = self.REPORT_RE.search(piece) is not None
+        if report:
+            self.report_left = self.REPORT_LINES + 1  # the start line, then REPORT_LINES more
+        if piece.startswith(self.tag) or self.report_left > 0 or self.CHECK_FAILED in piece:
+            kind = "K"
+            self.report_left = max(0, self.report_left - 1)
+        elif self.head_left > 0:
+            kind = "H"
+            self.head_left -= len(piece)
+        else:
+            kind = "L"
+        with self.lock:
+            last = self.items[-1] if self.items else None
+            if kind != "K" and last and last[0] == kind and len(last[1]) < self.PIECE:
+                last[1] += piece
+            else:
+                self.items.append([kind, piece if kind == "K" else bytearray(piece)])
+            if kind == "L":
+                self.loose += len(piece)
+                if self.loose > 2 * self.TAIL_MAX:
+                    self._compact()
+
+    def _compact(self):
+        """Drops the oldest "L" items down to TAIL_MAX bytes; caller holds lock."""
+        out = []
+        dropping = True
+        for item in self.items:
+            if dropping and item[0] == "L" and self.loose - len(item[1]) < self.TAIL_MAX:
+                dropping = False  # keep at least TAIL_MAX bytes from the end
+            if dropping and item[0] == "L":
+                self.loose -= len(item[1])
+                if out and out[-1][0] == "G":
+                    out[-1][1] += len(item[1])
+                else:
+                    out.append(["G", len(item[1])])
+                continue
+            if item[0] == "G" and out and out[-1][0] == "G":
+                out[-1][1] += item[1]
+                continue
+            out.append(item)
+        self.items = out
 
     def data(self, grace):
         self.thread.join(grace)
-        return b"".join(self.chunks)
+        with self.lock:
+            if self.loose > self.TAIL_MAX:
+                self._compact()
+            return b"".join(
+                b"[... %d bytes of output omitted ...]\n" % item[1] if item[0] == "G" else item[1]
+                for item in self.items
+            )
 
     def still_open(self):
         return self.thread.is_alive()
@@ -342,15 +450,54 @@ def write_log(name, stdout, stderr):
     return path
 
 
+# A stack frame in a student file: TSan prints "#0 fn vsfs/fs.c:12 (...)", memcheck
+# "at 0x...: fn (fs.c:12)".
+OWN_FRAME_RE = re.compile(
+    r"#\d+ (\S+) (?:\S*/)?vsfs/((?:inode|fs)\.c:\d+)"
+    r"|(?:at|by) 0x[0-9A-Fa-f]+: (\S+) \(((?:inode|fs)\.c:\d+)\)"
+)
+
+
+# The first line of a stack; TSan prints a stack it cannot restore as one line with no frame.
+STACK_START_RE = re.compile(r"^\s*#0 |^(==\d+==)?\s+at 0x|^\s*\[failed to restore the stack\]")
+
+
+def own_frames(lines):
+    """For each of the report's first two stacks (a race's two accesses; a bad access and where its
+    block was freed), its frames in inode.c or fs.c, innermost first and at most three, as
+    `fn file:line < caller file:line`; up to the end of the report."""
+    stacks = []
+    for line in lines[:80]:
+        if SANITIZER_RE.search(line) or MEMCHECK_END in line:
+            break
+        if STACK_START_RE.match(line):
+            if len(stacks) == 2:
+                break
+            stacks.append([])
+        m = OWN_FRAME_RE.search(line)
+        if m and stacks and len(stacks[-1]) < 3:
+            stacks[-1].append("%s %s" % (m.group(1) or m.group(3), m.group(2) or m.group(4)))
+    return [" < ".join(s) for s in stacks if s]
+
+
 def scan_sanitizer(stderr):
     lines = stderr.decode(errors="replace").splitlines()
     for i, line in enumerate(lines):
         if SANITIZER_RE.search(line):
-            # A memcheck marker line carries no detail; the line after it names the finding.
+            # A memcheck marker line carries no detail; the next line names the finding, after a
+            # "Thread N:" line when the error is on another thread than the one before it.
             if MEMCHECK_MARK in line:
-                rest = lines[i + 1] if i + 1 < len(lines) else "report cut off (see the log)"
-                return "memcheck: " + re.sub(r"^==\d+==\s*", "", rest).strip()
-            return line.strip()
+                rest = "report cut off (see the log)"
+                for nxt in lines[i + 1 : i + 3]:
+                    nxt = re.sub(r"^==\d+==\s*", "", nxt).strip()
+                    if not re.match(r"Thread \d+( .*)?:$", nxt):
+                        rest = nxt
+                        break
+                found = "memcheck: " + rest
+            else:
+                found = line.strip()
+            frames = own_frames(lines[i + 1 :])
+            return found + (" [in your code: %s]" % "; ".join(frames) if frames else "")
     return None
 
 
@@ -384,7 +531,7 @@ def make_result(name, t0, rc, note, stdout, stderr, problems, parts=None, saniti
     elif note:
         r.update(verdict="WRONG", detail=note)
     elif problems:
-        r.update(verdict="WRONG", detail="; ".join(problems)[:400])
+        r.update(verdict="WRONG", detail="; ".join(problems)[:600])
     else:
         r.update(verdict="PASS", detail="", passed=True)
     if parts is None:
@@ -419,6 +566,44 @@ def unit_command(name, c):
     return [os.path.join(bin_dir(c["flavour"]), c["binary"]), "--run", c["function"]]
 
 
+UNIT_CHECK_RE = re.compile(r"^(harness/tests/[A-Za-z0-9_]+\.c):(\d+): CHECK failed")
+
+
+def check_comment(check_line):
+    """The comment just above a failed CHECK of a unit test, which states the rule the check holds
+    the code to, or None. It ends within four code lines above the CHECK, with no blank line and
+    inside the same function (a function's own header comment describes the helper, not the
+    rule)."""
+    m = UNIT_CHECK_RE.match(check_line)
+    if not m:
+        return None
+    try:
+        with open(os.path.join(ROOT, m.group(1)), encoding="utf-8", errors="replace") as f:
+            src = f.read().splitlines()
+    except OSError:
+        return None
+    i, code = int(m.group(2)) - 2, 0
+    while 0 <= i < len(src) and code <= 4:
+        if not src[i].strip():
+            return None
+        if not src[i][:1].isspace() and not src[i].lstrip().startswith(("/*", "*")):
+            return None
+        if src[i].strip().endswith("*/"):
+            end = i
+            while i >= 0 and "/*" not in src[i]:
+                i -= 1
+            if i < 0:
+                return None
+            words = []
+            for l in src[i : end + 1]:
+                l = re.sub(r"^\*\s?", "", re.sub(r"\*/$", "", re.sub(r"^/\*+\s?", "", l.strip())))
+                words.append(l)
+            return " ".join(" ".join(words).split()) or None
+        code += 1
+        i -= 1
+    return None
+
+
 def run_unit(name, c):
     t0 = time.time()
     rc, out, err, note = run_process(
@@ -426,7 +611,13 @@ def run_unit(name, c):
     )
     problems = []
     if rc is not None and rc > 0:
-        problems.append("exit %d: %s" % (rc, err.decode(errors="replace").strip()[-300:]))
+        lines = err.decode(errors="replace").strip().splitlines() or [""]
+        first = next((l for l in lines if "CHECK failed" in l), lines[0])
+        msg = first[:300] + ("; " + lines[-1][:100] if lines[-1] != first else "")
+        why = check_comment(first)
+        if why:
+            msg += " [the test's comment above it: %s]" % why[:300]
+        problems.append("exit %d: %s" % (rc, msg))
     elif rc == 0 and not out.decode(errors="replace").endswith(
         "%s: %s passed\n" % (c["binary"], c["function"])
     ):
@@ -472,10 +663,11 @@ register_kind("hang", run_hang, hang_command)
 # test's data fits it with room to spare, except where a test fills it on purpose. The program runs
 # every phase of the test itself (see harness/apps/app.h): format, setup when it
 # has one, run, fsck, verify (or mount), fsck. It prints one summary line per phase and per fsck,
-# and the test is judged from those lines alone. The run component holds when format exited 0 with
-# result ok, and setup (when present) and run each have result ok and a drained line, the
-# statistics line a phase prints once every descriptor is closed and before it unmounts; with
-# contract, the run's drained line must also count no disk-contract violation. The post component
+# and the test is judged from those lines alone. The run component holds when format exited 0 (in a
+# checker repetition with any status: its report is judged on its own) with result ok, and setup
+# (when present) and run each have result ok and a drained line, the statistics line a phase prints
+# once every descriptor is closed and before it unmounts; with contract, the run's drained line must
+# also count no disk-contract violation. The post component
 # holds when the fsck after run is clean, verify (or mount) has result ok and a drained line, and
 # the fsck after verify is clean. What happens after a phase has drained (the unmount and the exit)
 # counts only with unmount, which requires every mount phase to exit 0 with status ok; the program
@@ -484,7 +676,8 @@ register_kind("hang", run_hang, hang_command)
 # is a hang guard per plain repetition, times the flavour's factor for the others: a repetition
 # still running when it expires is killed with its whole process group, and the test ends there.
 # In a checker flavour a report anywhere in the command's stderr fails the test, and so does a phase
-# ending by SIGILL; a checker this machine cannot run fails the repetition.
+# ending by SIGILL or, under TSan, exiting 66; a checker this machine cannot run fails the
+# repetition.
 # -----------------------------------------------------------------------------------------------
 FLOW_WEIGHTS = {"C": {"run": 0.6, "post": 0.4}}
 SUMMARY_TAG = '{"phase":'
@@ -543,11 +736,13 @@ def flow_command(name, c):
     return flow_env_words(c["flavours"][0]) + flow_cmd(c, 0)
 
 
-def summaries(stdout):
+def summaries(stdout, twice=None):
     """The program's summary lines by key: the phase, or "fsck:run" and "fsck:verify" for the
-    checks. The last line of a key wins. The program relays what a phase prints a line at a time,
-    each line ended by a newline, with the phase's name in front, so no relayed line starts with
-    SUMMARY_TAG; any other character that ends a line elsewhere is part of the line here."""
+    checks. The last line of a key wins; a key seen again is appended to `twice`, since the
+    program prints each summary once and a second line came from elsewhere. The program relays
+    what a phase prints a line at a time, each line ended by a newline, with the phase's name in
+    front, so no relayed line starts with SUMMARY_TAG; any other character that ends a line
+    elsewhere is part of the line here."""
     found = {}
     for line in stdout.decode(errors="replace").split("\n"):
         if not line.startswith(SUMMARY_TAG):
@@ -560,6 +755,8 @@ def summaries(stdout):
         if key == "fsck":
             key = "fsck:%s" % s.get("after")
         if isinstance(key, str):
+            if key in found and twice is not None:
+                twice.append(key)
             found[key] = s
     return found
 
@@ -640,7 +837,8 @@ def flow_repetition(name, c, rep, result, log_out, log_err, checked):
         cmd += ["--save-image", image]
     env = child_env(flavour, flow_env(flavour))
     rc, out, err, note = run_process(cmd, env, rep_timeout(c, flavour))
-    s = summaries(out)
+    twice = []
+    s = summaries(out, twice)
     ended = program_end(rc, note, err)
     problems = result["problems"]
     notes = []
@@ -749,6 +947,9 @@ def flow_repetition(name, c, rep, result, log_out, log_err, checked):
         result["post"][rep] = post_good
 
     judge()
+    for key in twice:
+        fail("%s: its summary line was printed more than once" % key)
+        result["run"][rep] = result["post"][rep] = False
     if note and not note.startswith("timeout"):
         fail(note)
         result["run"][rep] = result["post"][rep] = False
@@ -759,8 +960,13 @@ def flow_repetition(name, c, rep, result, log_out, log_err, checked):
         for key in FLOW_PHASES:
             if key in s and s[key].get("end") == "signal" and s[key].get("code") == signal.SIGILL:
                 reports.append(b"\n%s: %s\n" % (key.encode(), TRAP_REPORT.encode()))
+            if (flavour == "tsan" and key in s and s[key].get("end") == "exit"
+                    and s[key].get("code") == TSAN_EXITCODE):
+                reports.append(b"\n%s: %s\n" % (key.encode(), TSAN_EXIT_REPORT.encode()))
         if rc == -signal.SIGILL:
             reports.append(b"\nthe program: %s\n" % TRAP_REPORT.encode())
+        if flavour == "tsan" and rc == TSAN_EXITCODE:
+            reports.append(b"\nthe program: %s\n" % TSAN_EXIT_REPORT.encode())
         checked += reports
     passed = result["run"][rep] and result["post"][rep] and not note
     if image and passed and not scan_sanitizer(b"".join(reports)):
@@ -863,13 +1069,21 @@ def run_test(name, c):
 
 TIMEOUT_HINT = (
     "hint: a test that hangs runs until its time limit (--list shows it), and its TSan and memcheck "
-    "repetitions have 6 and 3 times that limit; while a test hangs, run only it: ./grade.py NAME"
+    "repetitions have 6 and 3 times that limit; while a test hangs, run only it: ./grade.py NAME. "
+    "A hang is usually a deadlock (a thread locking a lock it holds, or two locks taken in both "
+    "orders): run the command of --list NAME under gdb and get every thread's stack (the guide's "
+    "Reference)"
 )
-timeout_hinted = False  # whether this run has printed TIMEOUT_HINT
+CRASH_HINT = (
+    "hint: to see where a crash happened, run the command of --list NAME under gdb and type bt at "
+    "the signal (the guide's Reference shows how for a program with phases); an abort inside "
+    "malloc or free usually means a block was written past its end or freed twice: run the "
+    "command under valgrind"
+)
+hinted = set()  # the hints this run has printed
 
 
 def report(r):
-    global timeout_hinted
     if r["passed"]:
         print("****SUCCESS: %s****" % r["name"])
     elif r["verdict"] == "SKIPPED":
@@ -879,9 +1093,15 @@ def report(r):
         print("%s: %s" % (r["verdict"], r["detail"]))
         if r.get("log_path"):
             print("See %s for error details" % os.path.relpath(r["log_path"], ROOT))
-        if r["verdict"] == "TIMEOUT" and not timeout_hinted:
-            timeout_hinted = True
-            print(TIMEOUT_HINT)
+        if r["verdict"] == "TIMEOUT":
+            hint = TIMEOUT_HINT
+        elif "killed by signal" in r["detail"]:
+            hint = CRASH_HINT
+        else:
+            hint = None
+        if hint and hint not in hinted:
+            hinted.add(hint)
+            print(hint)
     sys.stdout.flush()
 
 
@@ -962,18 +1182,57 @@ def sweep_stale_runs():
 # -----------------------------------------------------------------------------------------------
 # Build, run, score
 # -----------------------------------------------------------------------------------------------
+def make_env():
+    """The environment of make: the variables the Makefile takes from the environment to choose
+    where it builds and what it compiles must not come from the user's shell, nor from an outer
+    make (`make test BUILD=x` passes BUILD=x down in MAKEFLAGS)."""
+    env = dict(os.environ)
+    for k in ("BUILD", "SRC_DIR", "PMOD_DIR", "MAKEFILES", "MAKEFLAGS", "MFLAGS", "MAKELEVEL"):
+        env.pop(k, None)
+    return env
+
+
+@contextlib.contextmanager
+def build_lock():
+    """Two graders in one tree would run two makes over the same objects; the second waits."""
+    try:
+        fd = os.open(os.path.join(ROOT, ".grade.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if "build_lock" not in hinted:
+                    hinted.add("build_lock")
+                    sys.stderr.write(
+                        "grade.py: waiting for another grade.py building in this directory\n"
+                    )
+                    sys.stderr.flush()
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        yield
+    finally:
+        os.close(fd)
+
+
 def build(targets):
     """Runs `make <target>` for each target in turn; returns (ok, output of the first failure)."""
     for target in targets:
         cmd = ["make", "-j%d" % jobs] + ([target] if target else [])
         try:
-            r = subprocess.run(
-                cmd,
-                cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=900 * timeout_multiplier,
-            )
+            with build_lock():
+                r = subprocess.run(
+                    cmd,
+                    cwd=ROOT,
+                    env=make_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=900 * timeout_multiplier,
+                )
         except subprocess.TimeoutExpired:
             return False, "%s did not finish" % " ".join(cmd)
         if r.returncode != 0:
@@ -988,13 +1247,15 @@ def check_symbols():
     """Runs the rule gate (`make check-symbols`); returns (ok, lines naming the violations, other
     output of a failed run)."""
     try:
-        r = subprocess.run(
-            ["make", "-s", "check-symbols"],
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=900 * timeout_multiplier,
-        )
+        with build_lock():
+            r = subprocess.run(
+                ["make", "-s", "check-symbols"],
+                cwd=ROOT,
+                env=make_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=900 * timeout_multiplier,
+            )
     except subprocess.TimeoutExpired:
         return False, [], "make check-symbols did not finish"
     if r.returncode == 0:
@@ -1050,7 +1311,7 @@ def earned(name, result):
     return point_of[name] * sum(w[k] for k in w if parts.get(k))
 
 
-def score(selected, results, everything):
+def score(selected, results, everything, interrupted=False):
     sel = set(selected)
     total = [0.0, 0.0]
     print()
@@ -1066,7 +1327,13 @@ def score(selected, results, everything):
         total[1] += mx
     print(
         "%s: %.2f / %.2f"
-        % ("Score" if everything else "Score (selected tests only)", total[0], total[1])
+        % (
+            "Score (interrupted; tests not finished count 0)"
+            if interrupted
+            else "Score" if everything else "Score (selected tests only)",
+            total[0],
+            total[1],
+        )
     )
 
 
@@ -1083,6 +1350,10 @@ def on_terminate(signum, frame):
 
 def main(argv):
     resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+    # Details quote what the tests printed; in a non-UTF-8 locale escape what it cannot encode.
+    if sys.stdout.encoding.replace("-", "").lower() != "utf8":
+        enc = sys.stdout.encoding
+        sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding=enc, errors="backslashreplace")
     global jobs, bin_prefix, keep_images, image_dir, run_id
     cancelled.clear()
     names, list_only = [], False
@@ -1123,10 +1394,22 @@ def main(argv):
                 print("The submission uses what the assignment forbids, so no test was run:")
                 for l in found:
                     print("  " + l)
-                if any(l.startswith("banned construct") for l in found):
+                if any(l.startswith(("banned construct", "banned instruction")) for l in found):
                     print(
-                        "A banned atomic, assembly or sanitizer opt-out construct anywhere in "
-                        "vsfs/inode.c or vsfs/fs.c counts, comments included."
+                        "A banned atomic, assembly, CPU pause, inlined block copy or sanitizer "
+                        "opt-out construct anywhere in vsfs/inode.c or vsfs/fs.c counts, comments "
+                        "included, however it is spelled."
+                    )
+                if any(l.startswith(("banned definition", "banned section")) for l in found):
+                    print(
+                        "No code of yours may run when the program starts or ends (constructors, "
+                        "destructors), and no global name of yours may start with an underscore or "
+                        "be one the C library defines: make helpers static."
+                    )
+                if any(l.startswith("banned symbol: __pthread_") for l in found):
+                    print(
+                        "A __pthread_ name comes from a pthread macro, such as "
+                        "pthread_cleanup_push/pop (thread cancellation, which is not allowed)."
                     )
                 if any(l.startswith("redefinition") for l in found):
                     print(
@@ -1136,11 +1419,12 @@ def main(argv):
                 if any(l.startswith("layer violation") for l in found):
                     print(
                         "fs.c may call only the functions of fs.h and the inode_* functions of "
-                        "inode.h, and inode.c only those of inode.h; make every other "
-                        "helper static."
+                        "inode.h, never the disk, and inode.c only those of inode.h and vdisk.h: "
+                        "a helper fs.c needs belongs in fs.c, and every helper is static."
                     )
             else:
-                print("****FAILED: make check-symbols****")
+                # No rule was named: the rule gate could not preprocess or compile the module.
+                print("****FAILED: make****")
                 print("BUILD: %s" % detail)
                 print("The build failed, so no test was run.")
             print("\nScore: 0.00 / 100.00")
@@ -1207,7 +1491,7 @@ def main(argv):
         for flavour in sanitized:
             built[flavour], detail = build([flavour])
             if not built[flavour]:
-                print("note: the %s build failed, so its tests are skipped and score 0." % flavour)
+                print("note: the %s build failed, so its tests fail and score 0." % flavour)
                 print(detail)
     everything = not names
 
@@ -1223,7 +1507,13 @@ def main(argv):
         sweep_stale_runs()
         if keep_images:
             image_dir = tempfile.mkdtemp(prefix="vsfs-images-")
-        os.makedirs(LOG_DIR, exist_ok=True)
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+        except OSError as e:
+            sys.stderr.write(
+                "grade.py: cannot use %s for the test logs: %s\n" % (LOG_DIR, e.strerror)
+            )
+            return 2
         for flavour in sanitized:
             if not built.get(flavour, True):
                 runnable[flavour] = False
@@ -1232,7 +1522,9 @@ def main(argv):
                 flavour, flow_programs(n for n in selected if flavour in flavours_of(n))
             )
             if not runnable[flavour]:
-                print("note: the %s programs cannot run here, so its tests are skipped and score 0." % flavour)
+                print(
+                    "note: the %s programs cannot run here, so its tests fail and score 0." % flavour
+                )
         try:
             exclusive = [n for n in selected if test_cases[n].get("exclusive")]
             parallel = [n for n in selected if not test_cases[n].get("exclusive")]
@@ -1244,16 +1536,19 @@ def main(argv):
             for n, f in futures:
                 results[n] = f.result()
                 report(results[n])
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, BrokenPipeError) as e:
+            # With no reader left for the output, the remaining tests are not worth running.
             saved_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
             with live_lock:
                 cancelled.set()
                 procs = list(live)
-            print("\nInterrupted: killing the running tests")
             for p in procs:
                 kill_group(p.pid)
             for _, f in futures:
                 f.cancel()
+            if isinstance(e, BrokenPipeError):
+                raise
+            print("\nInterrupted: killing the running tests")
             status = 130
         finally:
             try:
@@ -1273,7 +1568,7 @@ def main(argv):
                 print("disk images of the failed repetitions kept in %s" % image_dir)
             else:
                 print("no repetition failed, so no disk image was kept")
-    score(selected, results, everything)
+    score(selected, results, everything, status == 130)
     return status
 
 
@@ -1303,10 +1598,16 @@ B_CASES = [
 ]
 
 
+# The cases that fill the disk or the inode table also run under memcheck: no other test reaches the
+# -ENOSPC paths of the full stack, so a leak or a bad access there would otherwise go unseen.
+B_MEMCHECK = ("enospc_blocks", "enospc_inodes")
+
+
 def register_section_b():
     names = []
     for case in B_CASES:
-        names.append(add_flow("B", case, "seqtest " + case, 1))
+        flavours = ("plain", "memcheck") if case in B_MEMCHECK else ("plain",)
+        names.append(add_flow("B", case, "seqtest " + case, 1, flavours=flavours))
     add_section("B. Sequential full stack", 25, names)
 
 
@@ -1350,12 +1651,14 @@ def register_section_c():
 extension_hooks.append(register_section_c)
 
 
-# Section D. The gate cases stall a call inside the disk on file block 5 of X and require another
-# operation to finish meanwhile; the contract cases count the run phase's disk-contract violations.
+# Section D. The gate cases stall a call inside the disk on file block 5 of X (in diff_file_grow, on
+# the zero fill of the block it takes) and require another operation to finish meanwhile; the
+# contract cases count the run phase's disk-contract violations.
 # (case, threads, scale, latency_us, contract)
 D_CASES = [
     ("diff_file_read", 2, 1, 20, False),
     ("diff_file_write", 2, 1, 20, False),
+    ("diff_file_grow", 2, 1, 20, False),
     ("diff_file_create", 2, 1, 20, False),
     ("same_file_read", 2, 1, 20, False),
     ("contract_inode_block", 8, 100, 50, True),
@@ -1386,4 +1689,14 @@ extension_hooks.append(register_section_d)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        rc = main(sys.argv[1:])
+        sys.stdout.flush()
+    except KeyboardInterrupt:
+        sys.stderr.write("\ngrade.py: interrupted\n")
+        rc = 130
+    except BrokenPipeError:
+        # The reader of the output went away: leave quietly.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        rc = 141
+    sys.exit(rc)

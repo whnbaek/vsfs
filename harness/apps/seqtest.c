@@ -1,5 +1,5 @@
 /*
- * seqtest CASE [flags]: one single-threaded case per file-system call. A case has a run phase and may
+ * seqtest CASE [flags]: one single-threaded case per behaviour. A case has a run phase and may
  * have setup and verify phases. A case checks with CHECK and its relatives; the first failed check
  * records the failure and ends the phase.
  */
@@ -12,13 +12,18 @@
 
 #include "inode.h"
 #include "app.h"
+#include "appio.h"
 #include "syscalls.h"
 
 static jmp_buf case_env;
 
 static void check_fail(const char *file, int line, const char *what, int err)
 {
-    app_fail("%s:%d: %s (errno %d: %s)", file, line, what, err, strerror(err));
+    if (err != 0) {
+        app_fail("%s:%d: %s (errno %d: %s)", file, line, what, err, strerror(err));
+    } else {
+        app_fail("%s:%d: %s", file, line, what);
+    }
     longjmp(case_env, 1);
 }
 
@@ -28,16 +33,35 @@ static void check_value_fail(const char *file, int line, const char *expr, long 
     longjmp(case_env, 1);
 }
 
-#define CHECK(cond) do { if (!(cond)) { check_fail(__FILE__, __LINE__, #cond, errno); } } while (0)
+/* The end of a listing: fs_readdir returned r, which must be 0. */
+static void listing_end(const char *file, int line, int r)
+{
+    if (r != 0) {
+        app_fail("%s:%d: fs_readdir returned %d (errno %d: %s)%s", file, line, r, errno,
+                 strerror(errno),
+                 errno == EIO ? "; EIO: vsfs_readdir broke its contract (how: stderr in the log)"
+                              : "");
+        longjmp(case_env, 1);
+    }
+}
+
+/* errno is reported only when the condition's own calls set it. */
+#define CHECK(cond) \
+    do { errno = 0; if (!(cond)) { check_fail(__FILE__, __LINE__, #cond, errno); } } while (0)
 #define CHECK_EQ(expr, want) \
     do { long long g_ = (long long)(expr); long long w_ = (long long)(want); \
          if (g_ != w_) { check_value_fail(__FILE__, __LINE__, #expr, g_, w_); } } while (0)
 /* expr must return -1 with errno e. */
 #define CHECK_ERR(expr, e) \
     do { errno = 0; long long r_ = (long long)(expr); int e_ = errno; \
-         if (r_ != -1 || e_ != (e)) { \
-             app_fail("%s:%d: %s returned %lld with errno %d (%s), expected -1 with %s", __FILE__, __LINE__, \
-                      #expr, r_, e_, strerror(e_), #e); \
+         if (r_ != -1) { \
+             app_fail("%s:%d: %s returned %lld, expected -1 with %s", __FILE__, __LINE__, \
+                      #expr, r_, #e); \
+             longjmp(case_env, 1); \
+         } \
+         if (e_ != (e)) { \
+             app_fail("%s:%d: %s failed with errno %d (%s), expected %s", __FILE__, __LINE__, \
+                      #expr, e_, strerror(e_), #e); \
              longjmp(case_env, 1); \
          } } while (0)
 
@@ -58,10 +82,16 @@ static void fill_pat(void *buf, size_t n, uint64_t key, uint64_t off)
     }
 }
 
+/* The latest blocks stay reachable from here: a failed check jumps past the case's free() calls,
+ * and a leak checker would report the blocks it skips as the module's leak. */
+static void *recent_blocks[8];
+static unsigned nrecent_blocks;
+
 static void *xmalloc(size_t n)
 {
     void *p = malloc(n ? n : 1);
     CHECK(p != NULL);
+    recent_blocks[nrecent_blocks++ % (sizeof recent_blocks / sizeof recent_blocks[0])] = p;
     return p;
 }
 
@@ -139,9 +169,12 @@ static void expect_bytes(int fd, const void *want, size_t n, off_t off)
 
 static void expect_size(int fd, uint64_t size, uint32_t nblocks)
 {
-    struct fs_stat st = stat_ok(fd);
+    struct fs_stat st;
+    CHECK(app_fstat(fd, &st) == 0);
     CHECK_EQ(st.size, size);
-    CHECK_EQ(st.nblocks, nblocks);
+    if (st.ino != 0) {
+        CHECK_EQ(st.nblocks, nblocks);
+    }
 }
 
 #define MAX_NAMES 128
@@ -160,7 +193,7 @@ static void list_names(struct names *out)
         CHECK(out->n < MAX_NAMES);
         memcpy(out->name[out->n++], name, sizeof name);
     }
-    CHECK_EQ(r, 0);
+    listing_end(__FILE__, __LINE__, r);
 }
 
 static int has_name(const struct names *l, const char *name)
@@ -282,6 +315,17 @@ static void c_names(const struct app_opts *o)
     n28[FS_NAME_MAX + 1] = '\0';
 
     CHECK_EQ(fs_close(open_ok(n27, FS_RDWR | FS_CREAT)), 0);
+    /* Names that differ only in their last byte are two files. */
+    char n27b[FS_NAME_MAX + 1];
+    memcpy(n27b, n27, sizeof n27b);
+    n27b[FS_NAME_MAX - 1] = 'b';
+    int fb = open_ok(n27b, FS_RDWR | FS_CREAT);
+    CHECK_EQ(fs_write(fb, "b", 1), 1);
+    CHECK_EQ(fs_close(fb), 0);
+    fb = open_ok(n27, FS_RDONLY);
+    expect_size(fb, 0, 0);
+    CHECK_EQ(fs_close(fb), 0);
+    CHECK_EQ(fs_unlink(n27b), 0);
     CHECK_ERR(fs_open(n28, FS_RDWR | FS_CREAT), ENAMETOOLONG);
     CHECK_ERR(fs_open(n28, FS_RDONLY), ENAMETOOLONG);
     CHECK_ERR(fs_open("", FS_RDWR | FS_CREAT), EINVAL);
@@ -427,6 +471,8 @@ static void c_rw_edge(const struct app_opts *o)
     CHECK_ERR(fs_pread(fd, buf, 1, -1), EINVAL);
     CHECK_ERR(fs_pwrite(fd, buf, 1, MAXF), EFBIG);
     CHECK_ERR(fs_pwrite(fd, buf, 1, MAXF + 5000), EFBIG);
+    CHECK_ERR(fs_pwrite(fd, buf, 1, ((off_t)1 << 32) + 5), EFBIG);
+    CHECK_EQ(fs_pread(fd, buf, 10, ((off_t)1 << 32) + 5), 0);
     CHECK_EQ(fs_pwrite(fd, buf, 0, MAXF), 0);
     CHECK_EQ(fs_pwrite(fd, buf, 0, MAXF + 5000), 0);
     CHECK_EQ(fs_lseek(fd, MAXF, FS_SEEK_SET), MAXF);
@@ -489,6 +535,7 @@ static void c_max_file(const struct app_opts *o)
     CHECK_ERR(fs_write(fd, buf, 1), EFBIG);
     /* A write that crosses the limit is short and leaves the file ending at the limit. */
     CHECK_EQ(fs_pwrite(fd, buf, 64, MAXF - 10), 10);
+    CHECK_EQ(fs_pwrite(fd, buf, 1, MAXF - 1), 1);
     expect_size(fd, MAXF, 1);
 
     /* One write of more than the largest file fills every block and stops at the limit. */
@@ -605,6 +652,15 @@ static void c_enospc_inodes(const struct app_opts *o)
     CHECK_ERR(fs_open("extra", FS_RDWR | FS_CREAT), ENOSPC);
     want[5] = "more";
     expect_names((unsigned)nfree, want);
+    /* An unlink of the name in the last slot removes that entry only. */
+    CHECK_EQ(fs_unlink(names[nfree - 1]), 0);
+    expect_absent(names[nfree - 1]);
+    expect_names((unsigned)nfree - 1, want);
+    /* A listing that ends in a long run of empty slots. */
+    for (int i = nfree - 2; i >= 40; i--) {
+        CHECK_EQ(fs_unlink(names[i]), 0);
+    }
+    expect_names(40, want);
     free(names);
     free(want);
 }
@@ -615,14 +671,18 @@ static void c_unlink_basic(const struct app_opts *o)
     const char *want[] = {"keep"};
     int fd = open_ok("u", FS_RDWR | FS_CREAT);
     pwrite_pat(fd, 111, 0, 5000);
+    expect_size(fd, 5000, 2);
     CHECK_EQ(fs_close(fd), 0);
     CHECK_EQ(fs_close(open_ok("keep", FS_WRONLY | FS_CREAT)), 0);
     CHECK_EQ(fs_unlink("u"), 0);
     expect_absent("u");
     CHECK_ERR(fs_unlink("u"), ENOENT);
     expect_names(1, want);
+    /* A new file is empty, whether or not it reuses the number of a freed one. */
     fd = open_ok("u", FS_RDWR | FS_CREAT);
     expect_size(fd, 0, 0);
+    char c;
+    CHECK_EQ(fs_pread(fd, &c, 1, 0), 0);
     CHECK_EQ(fs_close(fd), 0);
     CHECK_EQ(fs_unlink("u"), 0);
 
@@ -659,6 +719,12 @@ static void c_unlink_basic(const struct app_opts *o)
         CHECK_EQ(fs_unlink(name), 0);
     }
     expect_names(1, want);
+
+    /* With every name unlinked, the directory must still pass the checker. */
+    CHECK_EQ(fs_close(open_ok("z", FS_WRONLY | FS_CREAT)), 0);
+    CHECK_EQ(fs_unlink("keep"), 0);
+    CHECK_EQ(fs_unlink("z"), 0);
+    expect_names(0, want);
 }
 
 static void c_readdir_basic(const struct app_opts *o)
@@ -696,8 +762,7 @@ static void c_readdir_basic(const struct app_opts *o)
         CHECK(nseen < N + LATE);
         memcpy(seen[nseen++], name, sizeof name);
     }
-    CHECK_EQ(r, 0);
-    CHECK_EQ(fs_readdir(&cursor, name), 0);
+    listing_end(__FILE__, __LINE__, r);
     for (int i = 0; i < N + LATE; i++) {
         unsigned count = 0;
         for (unsigned k = 0; k < nseen; k++) {

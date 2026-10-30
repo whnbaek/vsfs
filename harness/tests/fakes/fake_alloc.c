@@ -133,10 +133,24 @@ int alloc_block(alloc_t *a, uint32_t *blk)
 
 void alloc_free_block(alloc_t *a, uint32_t blk)
 {
-    (void)a;
+    struct vsfs_inode tab[VDISK_BLOCK_SIZE / sizeof(struct vsfs_inode)];
+    const uint32_t per = VDISK_BLOCK_SIZE / sizeof(struct vsfs_inode);
+
     pthread_mutex_lock(&mu);
     if (blk >= geo.nblocks || !blk_live[blk]) {
         die("alloc_free_block of a block not handed out:", blk);
+    }
+    for (uint32_t b = 0; b < geo.itable_blocks; ++b) {
+        vdisk_read(a->d, geo.itable_start + b, tab);
+        for (uint32_t i = 0; i < per; ++i) {
+            for (int k = 0; k < VSFS_NDIRECT; ++k) {
+                if (tab[i].direct[k] == blk) {
+                    fprintf(stderr, "fake_alloc: alloc_free_block of block %u, which the record of "
+                            "inode %u on disk still points to\n", blk, b * per + i);
+                    abort();
+                }
+            }
+        }
     }
     blk_live[blk] = 0;
     --nlive;
@@ -172,4 +186,12 @@ int fake_alloc_inode_is_live(uint32_t inum)
     int live = have_state && inum < geo.ninodes && inum_live[inum];
     pthread_mutex_unlock(&mu);
     return live;
+}
+
+uint32_t fake_alloc_next_block(void)
+{
+    pthread_mutex_lock(&mu);
+    uint32_t b = next_blk;
+    pthread_mutex_unlock(&mu);
+    return b;
 }

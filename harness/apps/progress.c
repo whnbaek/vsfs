@@ -2,12 +2,17 @@
  * progress CASE [flags]: progress and disk-contract cases, all in the run phase (the program has no
  * setup or verify).
  *
- * Gate cases create X (48 KB) and Y (8 KB), arm a gate on file block 5 of X and wait until thread
- * A's call on that block has stalled inside the disk. Thread B then runs one call, which must finish
- * while A stays stalled:
+ * Gate cases create X (48 KB unless noted) and Y (8 KB), arm a gate on file block 5 of X and wait
+ * until thread A's call on that block has stalled inside the disk. Thread B then runs its calls,
+ * which must finish while A stays stalled:
  *   diff_file_read    A preads file block 5 of X; B preads all of Y
- *   diff_file_write   A pwrites file block 5 of X; B creates Z, writes a block to it and closes it
- *   diff_file_create  A preads file block 5 of X; B creates Z, writes a block to it and closes it
+ *   diff_file_write   A pwrites file block 5 of X, which ends 100 bytes into that block, so the
+ *                     write grows X; B creates Z, writes a block to it and closes it, then
+ *                     unlinks Y (the unlink frees Y)
+ *   diff_file_grow    as diff_file_write, but X ends at file block 5, so A's write takes a new
+ *                     block, and the gate is on that block: A stalls in its zero fill
+ *   diff_file_create  A preads file block 5 of X; B creates Z, writes a block to it and closes it,
+ *                     then opens Y, unlinks it and closes it (the close frees Y)
  *   same_file_read    A preads file block 5 of X; B preads file block 0 of X
  * After the release A must finish too. Every wait is bounded by WAIT_MS, so a module in which B waits
  * for A's data I/O fails the case instead of hanging it. Once a bound leaves a worker inside its
@@ -16,12 +21,18 @@
  *
  * Contract cases run --threads threads, each on names of its own, --scale times:
  *   contract_inode_block  extending 64-byte pwrites, one file per thread created before the threads
- *                         start (their inodes share inode-table blocks), then one pwrite at
+ *                         start, after empty files that shift their inodes so that they share
+ *                         inode-table blocks and straddle two of them, then one pwrite at
  *                         FS_MAX_FILE_SIZE (EFBIG)
- *   contract_create       an open and an unlink of a name too long and of an invalid name, then per
- *                         iteration an open of a fresh name without FS_CREAT (ENOENT), its create,
- *                         close and unlink, and an open of it again (ENOENT), then a listing of the
- *                         directory
+ *   contract_create       a listing of the empty directory first, then a name of the longest
+ *                         length created before the threads start and unlinked after they end; per
+ *                         thread an open and an unlink of a name too long and of an invalid name,
+ *                         an unlink of an absent name, and a file unlinked while open (a
+ *                         zero-length pwrite and pread, a 64-byte write, then the close that frees
+ *                         it), then per iteration an open of a fresh name without FS_CREAT
+ *                         (ENOENT), its create, a 64-byte write, close and unlink (whose free runs
+ *                         beside the other threads' writes), and an open of it again (ENOENT), then
+ *                         a listing of the directory
  * They check every result here; the error paths run under the checkers too. Whether two requests to
  * one block were ever in flight together, at least one of them a write, is the violation count of
  * the run phase's statistics line.
@@ -43,7 +54,7 @@
 #define Y_SIZE (2 * BLK)
 #define GATE_FBLOCK 5
 
-enum { TAG_X = 1, TAG_Y, TAG_W, TAG_IB };
+enum { TAG_X = 1, TAG_Y, TAG_W, TAG_IB, TAG_CR };
 
 /* Written before any worker starts and only read afterwards. */
 static unsigned char xdata[X_SIZE], ydata[Y_SIZE], wdata[BLK];
@@ -124,7 +135,7 @@ static int op_read_y(struct worker *w)
 }
 
 /* Creates Z, writes one block to it and closes it. */
-static int op_create_z(struct worker *w)
+static int create_z(struct worker *w)
 {
     int fd = fs_open("Z", FS_RDWR | FS_CREAT);
     if (fd < 0) {
@@ -134,6 +145,40 @@ static int op_create_z(struct worker *w)
     ssize_t got = fs_write(fd, wdata, BLK);
     fs_close(fd);
     return check_write(w->what, got, BLK);
+}
+
+/* create_z, then an unlink of Y, which no one holds open: the unlink frees it. */
+static int op_create_z_unlink_y(struct worker *w)
+{
+    if (create_z(w) != 0) {
+        return -1;
+    }
+    if (fs_unlink("Y") != 0) {
+        app_fail("%s: fs_unlink(\"Y\") failed: %s", w->what, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* create_z, then an open, unlink and close of Y: the close frees it. */
+static int op_create_z_drop_y(struct worker *w)
+{
+    if (create_z(w) != 0) {
+        return -1;
+    }
+    int fd = fs_open("Y", FS_RDONLY);
+    if (fd < 0) {
+        app_fail("%s: fs_open(\"Y\") failed: %s", w->what, strerror(errno));
+        return -1;
+    }
+    int r = fs_unlink("Y");
+    int e = errno;
+    fs_close(fd);
+    if (r != 0) {
+        app_fail("%s: fs_unlink(\"Y\") failed: %s", w->what, strerror(e));
+        return -1;
+    }
+    return 0;
 }
 
 static void *worker_main(void *p)
@@ -232,6 +277,8 @@ struct gate_spec {
     const char *bfile;
     int bflags;
     const char *rule;
+    size_t xsize;                /* the size X is created with; 0 for X_SIZE */
+    int grow;                    /* gate the block A's write takes, not file block 5 of X */
 };
 
 static void gate_case(const struct gate_spec *s)
@@ -251,14 +298,15 @@ static void gate_case(const struct gate_spec *s)
     image(wdata, BLK, 2, 1, TAG_W, 0);
     a = (struct worker){.what = s->awhat, .op = s->aop, .fd = -1};
     b = (struct worker){.what = s->bwhat, .op = s->bop, .fd = -1};
-    if (make_file("X", xdata, X_SIZE) != 0 || make_file("Y", ydata, Y_SIZE) != 0) {
+    if (make_file("X", xdata, s->xsize ? s->xsize : X_SIZE) != 0 ||
+        make_file("Y", ydata, Y_SIZE) != 0) {
         return;
     }
     if ((a.fd = open_ok("X", s->aflags)) < 0 || (s->bfile && (b.fd = open_ok(s->bfile, s->bflags)) < 0)) {
         goto out;
     }
 
-    gate = fsctl_gate_arm("X", GATE_FBLOCK);
+    gate = s->grow ? fsctl_gate_arm_next_block() : fsctl_gate_arm("X", GATE_FBLOCK);
     if (gate < 0) {
         app_fail("arming the gate failed: %s", strerror(errno));
         goto out;
@@ -308,7 +356,7 @@ static void case_diff_file_read(const struct app_opts *o)
         .rule = RULE_DIFF});
 }
 
-/* After a gate case whose B was op_create_z: Z holds exactly B's block. */
+/* After a gate case whose B ran create_z: Z holds exactly B's block. */
 static void check_z(void)
 {
     if (app_failed()) {
@@ -327,9 +375,23 @@ static void case_diff_file_write(const struct app_opts *o)
 {
     (void)o;
     gate_case(&(struct gate_spec){
-        .awhat = "A's pwrite of file block 5 of X", .aop = op_write_x5, .aflags = FS_RDWR,
-        .bwhat = "B's create of Z, write of a block to it and close", .bop = op_create_z,
-        .rule = RULE_DIFF});
+        .awhat = "A's pwrite of file block 5 of X (a write that grows X)", .aop = op_write_x5,
+        .aflags = FS_RDWR, .xsize = GATE_FBLOCK * BLK + 100,
+        .bwhat = "B's create of Z, write of a block to it and close, then unlink of Y",
+        .bop = op_create_z_unlink_y, .rule = RULE_DIFF});
+    check_z();
+}
+
+static void case_diff_file_grow(const struct app_opts *o)
+{
+    (void)o;
+    gate_case(&(struct gate_spec){
+        .awhat = "A's pwrite of file block 5 of X (a write that takes a new block)",
+        .aop = op_write_x5, .aflags = FS_RDWR, .xsize = GATE_FBLOCK * BLK, .grow = 1,
+        .bwhat = "B's create of Z, write of a block to it and close, then unlink of Y",
+        .bop = op_create_z_unlink_y,
+        .rule = "an operation on one file must not wait for the data I/O of an operation on "
+                "another file, the zero fill of a block the other file takes included"});
     check_z();
 }
 
@@ -338,8 +400,11 @@ static void case_diff_file_create(const struct app_opts *o)
     (void)o;
     gate_case(&(struct gate_spec){
         .awhat = "A's pread of file block 5 of X", .aop = op_read_x5, .aflags = FS_RDONLY,
-        .bwhat = "B's create of Z, write of a block to it and close", .bop = op_create_z,
-        .rule = "a create must not wait for the data I/O of an operation on another file"});
+        .bwhat = "B's create of Z, write of a block to it and close, then open, unlink and "
+                 "close of Y",
+        .bop = op_create_z_drop_y,
+        .rule = "a create, an unlink or a close must not wait for the data I/O of an operation on "
+                "another file"});
     check_z();
 }
 
@@ -367,7 +432,7 @@ static void expect_records(int fd, const char *name, unsigned w, uint32_t tag, s
     struct fs_stat st;
     char why[256];
 
-    if (fs_fstat(fd, &st) != 0) {
+    if (app_fstat(fd, &st) != 0) {
         app_fail("thread %u: fs_fstat of %s failed: %s", w, name, strerror(errno));
         return;
     }
@@ -440,11 +505,38 @@ static int expect_err(unsigned w, const char *what, long r, int e)
     return 0;
 }
 
+/* Creates name, unlinks it while open, writes and reads zero bytes, writes rec and closes it: the
+ * close frees the file. Returns -1 after a failure. */
+static int unlink_while_open(unsigned w, const char *name, const unsigned char *rec, size_t n)
+{
+    unsigned char none[1];
+    const char *bad = NULL;
+    int fd = fs_open(name, FS_RDWR | FS_CREAT);
+
+    if (fd < 0) {
+        app_fail("thread %u: fs_open(\"%s\", FS_CREAT) failed: %s", w, name, strerror(errno));
+        return -1;
+    }
+    if (fs_unlink(name) != 0) {
+        bad = "fs_unlink while open";
+    } else if (fs_pwrite(fd, rec, 0, 0) != 0 || fs_pread(fd, none, 0, 0) != 0) {
+        bad = "a zero-length fs_pwrite or fs_pread";
+    } else if (fs_pwrite(fd, rec, n, 0) != (ssize_t)n) {
+        bad = "fs_pwrite";
+    }
+    if (bad) {
+        app_fail("thread %u: %s of %s failed: %s", w, bad, name, strerror(errno));
+    }
+    fs_close(fd);
+    return bad ? -1 : 0;
+}
+
 static void *create_worker(void *p)
 {
     struct cworker *a = p;
     unsigned w = a->t, n = a->o->scale;
     char name[FS_NAME_MAX + 1], longer[FS_NAME_MAX + 2];
+    unsigned char rec[2 * STAMP_UNIT];
     struct fs_stat st;
 
     memset(longer, 'L', FS_NAME_MAX + 1);
@@ -453,6 +545,12 @@ static void *create_worker(void *p)
         expect_err(w, "fs_open(\"a/b\")", fs_open("a/b", FS_RDWR | FS_CREAT), EINVAL) ||
         expect_err(w, "fs_unlink of a 28-byte name", fs_unlink(longer), ENAMETOOLONG) ||
         expect_err(w, "fs_unlink(\"..\")", fs_unlink(".."), EINVAL)) {
+        return NULL;
+    }
+    snprintf(name, sizeof name, "uo-%u", w);
+    image(rec, sizeof rec, (uint16_t)w, n, TAG_CR, 0);
+    if (expect_err(w, "fs_unlink of a name not yet created", fs_unlink(name), ENOENT) ||
+        unlink_while_open(w, name, rec, sizeof rec)) {
         return NULL;
     }
     for (unsigned i = 0; i < n; i++) {
@@ -465,8 +563,14 @@ static void *create_worker(void *p)
             app_fail("thread %u: fs_open(\"%s\", FS_CREAT) failed: %s", w, name, strerror(errno));
             return NULL;
         }
-        if (fs_fstat(fd, &st) != 0 || st.size != 0) {
+        if (app_fstat(fd, &st) != 0 || st.size != 0) {
             app_fail("thread %u: the new %s is not empty, or fs_fstat failed", w, name);
+        }
+        image(rec, sizeof rec, (uint16_t)w, i, TAG_CR, 0);
+        ssize_t r = fs_pwrite(fd, rec, sizeof rec, 0);
+        if (r != (ssize_t)sizeof rec) {
+            app_fail("thread %u: pwrite of %s returned %zd (%s)", w, name, r,
+                     r < 0 ? strerror(errno) : "short");
         }
         fs_close(fd);
         if (fs_unlink(name) != 0) {
@@ -503,6 +607,21 @@ static void contract(const struct app_opts *o, void *(*fn)(void *))
 
 static void case_contract_inode_block(const struct app_opts *o)
 {
+    /* Inodes 3-15 share the first inode-table block. Files created first and kept leave room there
+     * for half the threads' files, so the threads' records straddle two table blocks. */
+    unsigned pads = o->threads / 2 < 13 ? 13 - o->threads / 2 : 0;
+    for (unsigned p = 0; p < pads; p++) {
+        char name[FS_NAME_MAX + 1];
+        snprintf(name, sizeof name, "ib-pad-%u", p);
+        int fd = open_ok(name, FS_RDWR | FS_CREAT);
+        if (fd < 0) {
+            return;
+        }
+        if (fs_close(fd) != 0) {
+            app_fail("fs_close of \"%s\" failed: %s", name, strerror(errno));
+            return;
+        }
+    }
     for (unsigned t = 0; t < o->threads; t++) {
         char name[FS_NAME_MAX + 1];
         snprintf(name, sizeof name, "ib-%u", t);
@@ -515,22 +634,50 @@ static void case_contract_inode_block(const struct app_opts *o)
     contract(o, inode_block_worker);
 }
 
-/* Every created name was unlinked, so the directory lists nothing. */
-static void case_contract_create(const struct app_opts *o)
+static void expect_empty_dir(const char *when)
 {
-    contract(o, create_worker);
-    if (app_failed()) {
-        return;
-    }
     struct dirlist d;
     if (dir_list(&d) != 0) {
         app_fail("fs_readdir failed: %s", strerror(errno));
         return;
     }
     if (d.n > 0) {
-        app_fail("the directory lists \"%s\" after every created name was unlinked", d.names[0]);
+        app_fail("the directory lists \"%s\" %s", d.names[0], when);
     }
     dir_free(&d);
+}
+
+#define KEEP_NAME "kept-through-the-whole-run!" /* the longest name: 27 bytes */
+
+/*
+ * The threads' calls on names of their own, among them unlinks of absent names, must leave every
+ * other name in place: KEEP_NAME must still be there to unlink at the end. Every created name was
+ * unlinked, so the directory lists nothing at the end either.
+ */
+static void case_contract_create(const struct app_opts *o)
+{
+    expect_empty_dir("before any create");
+    if (app_failed()) {
+        return;
+    }
+    int fd = open_ok(KEEP_NAME, FS_RDWR | FS_CREAT);
+    if (fd < 0) {
+        return;
+    }
+    if (fs_close(fd) != 0) {
+        app_fail("fs_close of \"%s\" failed: %s", KEEP_NAME, strerror(errno));
+        return;
+    }
+    contract(o, create_worker);
+    if (app_failed()) {
+        return;
+    }
+    if (fs_unlink(KEEP_NAME) != 0) {
+        app_fail("fs_unlink(\"%s\") of the name created before the threads failed: %s", KEEP_NAME,
+                 strerror(errno));
+        return;
+    }
+    expect_empty_dir("after every created name was unlinked");
 }
 
 static const struct {
@@ -539,6 +686,7 @@ static const struct {
 } cases[] = {
     { "diff_file_read", case_diff_file_read },
     { "diff_file_write", case_diff_file_write },
+    { "diff_file_grow", case_diff_file_grow },
     { "diff_file_create", case_diff_file_create },
     { "same_file_read", case_same_file_read },
     { "contract_inode_block", case_contract_inode_block },

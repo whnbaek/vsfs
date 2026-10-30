@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "app.h"
+#include "appio.h"
 #include "syscalls.h"
 
 #define BLOCK 4096u
@@ -159,7 +160,7 @@ static void *writer(void *p)
         }
         case OP_STAT: {
             struct fs_stat st = {0};
-            if (fs_fstat(fd, &st) != 0 || st.size != m.size) {
+            if (app_fstat(fd, &st) != 0 || st.size != m.size) {
                 app_fail("writer %u op %u: fstat size is %llu, expected %llu", w, i, (unsigned long long)st.size,
                          (unsigned long long)m.size);
                 goto out;
@@ -211,7 +212,7 @@ static void verify_writer(const struct app_opts *o, unsigned w)
         }
     }
     struct fs_stat st = {0};
-    if (fs_fstat(fd, &st) != 0 || st.size != m.size) {
+    if (app_fstat(fd, &st) != 0 || st.size != m.size) {
         app_fail("%s has size %llu, expected %llu", name, (unsigned long long)st.size,
                  (unsigned long long)m.size);
         goto out;

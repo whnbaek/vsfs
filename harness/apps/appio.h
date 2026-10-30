@@ -181,4 +181,36 @@ static inline long dir_find_dup(struct dirlist *d)
     return -1;
 }
 
+/**
+ * @brief fs_fstat() that still reports the size when fs_fstat() is not implemented.
+ *
+ * Programs that read the size only to check a file's content use this, so one function not yet
+ * written does not fail every program. Where fs_fstat() fails with ENOSYS, the size is counted by
+ * reading to the end of the file and @p st->ino and @p st->nblocks are 0 (no file has inode 0).
+ *
+ * @return 0, or -1 with errno set as by fs_fstat() (or fs_pread() on the fallback).
+ */
+static inline int app_fstat(int fd, struct fs_stat *st)
+{
+    unsigned char buf[4096];
+    uint64_t size = 0;
+    ssize_t r;
+
+    if (fs_fstat(fd, st) == 0) {
+        return 0;
+    }
+    if (errno != ENOSYS) {
+        return -1;
+    }
+    memset(st, 0, sizeof *st);
+    while ((r = fs_pread(fd, buf, sizeof buf, (off_t)size)) > 0) {
+        size += (uint64_t)r;
+    }
+    if (r < 0) {
+        return -1;
+    }
+    st->size = size;
+    return 0;
+}
+
 #endif

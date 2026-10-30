@@ -10,11 +10,10 @@
 #define BS         VSFS_BLOCK_SIZE
 #define FIRST_INUM 3
 
-/* data holds VSFS_MAX_FILE_SIZE bytes once written; bit fb of mapped is set once block fb is. */
+/* data holds VSFS_MAX_FILE_SIZE bytes once written; rec.direct is the block map. */
 struct finode {
     struct vsfs_inode rec;
     uint8_t *data;
-    uint32_t mapped;
     uint32_t frees;
 };
 
@@ -23,16 +22,22 @@ static int have_state;
 static struct vsfs_super geo;
 static struct finode *tab;
 static unsigned latency_us;
+static unsigned free_delay_us;
+
+static void sleep_us(unsigned us)
+{
+    if (us) {
+        struct timespec ts = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
 
 static void wait_latency(void)
 {
     pthread_mutex_lock(&mu);
     unsigned us = latency_us;
     pthread_mutex_unlock(&mu);
-    if (us) {
-        struct timespec ts = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
-        nanosleep(&ts, NULL);
-    }
+    sleep_us(us);
 }
 
 static void die(const char *call, uint32_t inum, const char *why)
@@ -83,11 +88,12 @@ static struct finode *get(const char *call, uint32_t inum, int may_be_free)
     return &tab[inum];
 }
 
-/* Caller holds mu. */
-static void map(struct finode *f, uint32_t fb)
+/* Caller holds mu. A mapped block gets a nonzero number that names no real disk block; blocks
+ * counts the nonzero pointers, as in a record on disk. */
+static void map(struct finode *f, uint32_t inum, uint32_t fb)
 {
-    if (!(f->mapped >> fb & 1)) {
-        f->mapped |= 1u << fb;
+    if (f->rec.direct[fb] == 0) {
+        f->rec.direct[fb] = UINT32_MAX - (inum * VSFS_NDIRECT + fb);
         f->rec.blocks++;
     }
 }
@@ -154,10 +160,12 @@ int inode_free(itable_t *it, uint32_t inum)
     free(f->data);
     memset(&f->rec, 0, sizeof f->rec);
     f->data = NULL;
-    f->mapped = 0;
     f->frees++;
+    unsigned delay = free_delay_us;
+    free_delay_us = 0;
     pthread_mutex_unlock(&mu);
     wait_latency();
+    sleep_us(delay);
     return 0;
 }
 
@@ -179,7 +187,6 @@ int inode_write(itable_t *it, uint32_t inum, const struct vsfs_inode *in)
     return 0;
 }
 
-/* A mapped block is reported as a nonzero number that names no real disk block. */
 int inode_bmap(itable_t *it, uint32_t inum, uint32_t fblock, int alloc, uint32_t *blk)
 {
     int rc = 0;
@@ -191,9 +198,9 @@ int inode_bmap(itable_t *it, uint32_t inum, uint32_t fblock, int alloc, uint32_t
         rc = -EFBIG;
     } else {
         if (alloc) {
-            map(f, fblock);
+            map(f, inum, fblock);
         }
-        *blk = f->mapped >> fblock & 1 ? UINT32_MAX - (inum * VSFS_NDIRECT + fblock) : 0;
+        *blk = f->rec.direct[fblock];
     }
     pthread_mutex_unlock(&mu);
     return rc;
@@ -263,7 +270,7 @@ ssize_t inode_pwrite(itable_t *it, uint32_t inum, const void *buf, size_t n, uin
             abort();
         }
         memcpy(f->data + pos, (const uint8_t *)buf + done, len);
-        map(f, (uint32_t)(pos / BS));
+        map(f, inum, (uint32_t)(pos / BS));
         if (pos + len > f->rec.size) {
             f->rec.size = (uint32_t)(pos + len);
         }
@@ -278,6 +285,13 @@ void fake_inode_set_latency_us(unsigned us)
 {
     pthread_mutex_lock(&mu);
     latency_us = us;
+    pthread_mutex_unlock(&mu);
+}
+
+void fake_inode_set_free_delay_us(unsigned us)
+{
+    pthread_mutex_lock(&mu);
+    free_delay_us = us;
     pthread_mutex_unlock(&mu);
 }
 

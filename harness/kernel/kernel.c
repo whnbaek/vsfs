@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -425,21 +426,36 @@ static int vfs_unlink(const char *name)
 }
 
 /* A result with a name moves the cursor forward, to at most one block's slots, so every listing
- * ends. */
+ * ends. The module gets VSFS_NAME_MAX + 1 nonzero bytes for the name, so a missing NUL shows, and
+ * the byte after them must stay as it was. */
 static int vfs_readdir(uint32_t *cursor, char *name)
 {
     const uint32_t slots = VSFS_BLOCK_SIZE / sizeof(struct vsfs_dirent);
+    const char guard = 0x5A;
+    char buf[VSFS_NAME_MAX + 2];
     uint32_t from = *cursor;
     int r;
 
     if (!vfs_fs) {
         return -ENXIO;
     }
-    memset(name, 0, VSFS_NAME_MAX + 1);
-    r = vsfs_readdir(vfs_fs, cursor, name);
-    if (r > 1 || (r == 1 && (name[VSFS_NAME_MAX] != '\0' || *cursor <= from || *cursor > slots))) {
+    memset(buf, guard, sizeof buf);
+    r = vsfs_readdir(vfs_fs, cursor, buf);
+    const char *why = NULL;
+    if (r > 1) {
+        why = "it returned more than 1";
+    } else if (buf[VSFS_NAME_MAX + 1] != guard) {
+        why = "it wrote past the name's VSFS_NAME_MAX + 1 bytes";
+    } else if (r == 1 && !memchr(buf, '\0', VSFS_NAME_MAX + 1)) {
+        why = "the name has no NUL within VSFS_NAME_MAX + 1 bytes";
+    } else if (r == 1 && (*cursor <= from || *cursor > slots)) {
+        why = "the cursor did not move past the slot it started at, or went past the last slot";
+    }
+    if (why) {
+        fprintf(stderr, "vsfs_readdir broke its contract (EIO): %s\n", why);
         r = -EIO;
     }
+    memcpy(name, buf, VSFS_NAME_MAX + 1);
     return r;
 }
 
@@ -696,6 +712,40 @@ static int gate_block(const char *name, uint32_t fblock, uint32_t *blk)
     return -ENOENT;
 }
 
+/* The lowest free data block in the raw on-disk bitmap: the block alloc_block() takes next. */
+static int next_free_block(uint32_t *blk)
+{
+    unsigned char b[VSFS_BLOCK_SIZE];
+    struct vsfs_super sb, want;
+
+    peek(0, b);
+    memcpy(&sb, b, sizeof sb);
+    if (vsfs_geometry(sb.nblocks, sb.ninodes, &want) != 0 || memcmp(&sb, &want, sizeof sb) != 0 ||
+        sb.nblocks > vdisk_nblocks(mnt.disk)) {
+        return -EIO;
+    }
+    peek(2, b);
+    for (uint32_t i = 0; i < sb.data_blocks; i++) {
+        if (!((b[i / 8] >> (i % 8)) & 1)) {
+            *blk = sb.data_start + i;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+static int64_t arm_block(uint32_t blk)
+{
+    int r;
+
+    book_lock(&gates_mu);
+    if ((r = vdisk_gate_arm(mnt.disk, blk)) >= 0) {
+        gates_armed |= (uint32_t)1 << r;
+    }
+    book_unlock(&gates_mu);
+    return r;
+}
+
 static int64_t gate_arm(const char *name, int64_t fblock)
 {
     uint32_t blk;
@@ -707,12 +757,7 @@ static int64_t gate_arm(const char *name, int64_t fblock)
     if ((r = gate_block(name, (uint32_t)fblock, &blk)) != 0) {
         return r;
     }
-    book_lock(&gates_mu);
-    if ((r = vdisk_gate_arm(mnt.disk, blk)) >= 0) {
-        gates_armed |= (uint32_t)1 << r;
-    }
-    book_unlock(&gates_mu);
-    return r;
+    return arm_block(blk);
 }
 
 static int64_t gate_wait(int64_t gate, int64_t timeout_ms)
@@ -818,6 +863,20 @@ int fsctl_gate_arm(const char *name, uint32_t fblock)
         return ctl_ret(-ENXIO);
     }
     return ctl_ret(gate_arm(name, fblock));
+}
+
+int fsctl_gate_arm_next_block(void)
+{
+    uint32_t blk;
+    int r;
+
+    if (!mnt.disk) {
+        return ctl_ret(-ENXIO);
+    }
+    if ((r = next_free_block(&blk)) != 0) {
+        return ctl_ret(r);
+    }
+    return ctl_ret(arm_block(blk));
 }
 
 int fsctl_gate_wait_stalled(int gate, unsigned timeout_ms)

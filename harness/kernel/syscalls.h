@@ -87,10 +87,12 @@ int fs_fstat(int fd, struct fs_stat *st);
 int fs_unlink(const char *name);
 
 /** @brief Gets the next name of the directory: start with *@p cursor 0, call until it returns 0.
- *  Each name that exists for the whole listing is returned exactly once.
+ *  Each name that exists, in the same slot, for the whole listing is returned exactly once.
  *  @param[out] name  Room for FS_NAME_MAX + 1 bytes; receives the name, NUL-terminated.
  *  @return 1 with a name, 0 at the end. On failure -1 with errno EFAULT when @p cursor or @p name
- *          is NULL. */
+ *          is NULL; EIO when vsfs_readdir broke its contract (a result above 1, a write past
+ *          @p name, or, with a name, no NUL in it or a cursor that did not advance or exceeds the
+ *          number of slots). */
 int fs_readdir(uint32_t *cursor, char *name);
 
 #endif

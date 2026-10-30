@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "app.h"
+#include "appio.h"
 #include "syscalls.h"
 #include "stamp.h"
 
@@ -171,7 +172,7 @@ static void verify(const struct app_opts *o)
             last[(size_t)k * o->scale + app_rand(&rng) % o->scale] = i + 1;
         }
     }
-    if (fs_fstat(fd, &st) != 0 || st.size != (uint64_t)o->scale * PAGE_BYTES) {
+    if (app_fstat(fd, &st) != 0 || st.size != (uint64_t)o->scale * PAGE_BYTES) {
         app_fail("%s has size %llu, expected %llu", FILE_NAME, (unsigned long long)st.size,
                  (unsigned long long)o->scale * PAGE_BYTES);
         goto out;
