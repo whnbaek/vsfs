@@ -101,7 +101,7 @@ int inode_init(vdisk_t *d, const struct vsfs_super *sb, itable_t **out);
 /** @brief Frees the inode layer and its allocator. (Provided) */
 void inode_destroy(itable_t *it);
 
-/** @brief Reads inode @p inum's record, under its block's blk_mu. (Yours)
+/** @brief Reads inode @p inum's record from the disk, under its block's blk_mu. (Yours)
  *  @return 0. */
 int inode_read(itable_t *it, uint32_t inum, struct vsfs_inode *out);
 
@@ -114,8 +114,8 @@ int inode_write(itable_t *it, uint32_t inum, const struct vsfs_inode *in);
  *  @return 0, or -ENOSPC when no inode is free. */
 int inode_alloc(itable_t *it, uint16_t type, uint32_t *inum);
 
-/** @brief Writes an all-zero record for inode @p inum first, then frees each of its data blocks
- *  with alloc_free_block() and its number with alloc_free_inode(). (Yours)
+/** @brief Reads inode @p inum's record, writes an all-zero record, then frees each data block the
+ *  old record named with alloc_free_block() and the number with alloc_free_inode(). (Yours)
  *  @return 0. */
 int inode_free(itable_t *it, uint32_t inum);
 
@@ -131,9 +131,10 @@ int inode_bmap(itable_t *it, uint32_t inum, uint32_t fblock, int alloc, uint32_t
 ssize_t inode_pread(itable_t *it, uint32_t inum, void *buf, size_t n, uint64_t off);
 
 /** @brief Writes @p n bytes at @p off and raises the size to the end written. (Yours)
- *  @return 0 when @p n is 0; -EFBIG when @p off >= VSFS_MAX_FILE_SIZE; -ENOSPC when nothing fit;
- *          else the count written, short when the disk or VSFS_MAX_FILE_SIZE cut it off (then
- *          exactly [@p off, @p off + count) changed). A return <= 0 changes nothing. */
+ *  @return 0 when @p n is 0, whatever @p off; -EFBIG when @p off >= VSFS_MAX_FILE_SIZE; -ENOSPC
+ *          when nothing fit; else the count written, short when the disk or VSFS_MAX_FILE_SIZE cut
+ *          it off (then exactly [@p off, @p off + count) changed). A return <= 0 changes
+ *          nothing. */
 ssize_t inode_pwrite(itable_t *it, uint32_t inum, const void *buf, size_t n, uint64_t off);
 
 /* The allocator, at the end of inode_provided.c. Its calls may run concurrently. */

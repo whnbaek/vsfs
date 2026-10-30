@@ -5,7 +5,8 @@
  * The disk has no cache and no locks. Two requests to one block in flight together, either a
  * write, are a violation: the disk counts them (the tests check the count) but does not stop them,
  * so keep them apart with your locks. To change part of a block, read it, change your copy and
- * write it back, all under the block's lock.
+ * write it back, all under the lock that guards that block: blk_mu for an inode-table block; for a
+ * file's data block, the rw[] (or dir, for the root) that the fs layer holds.
  */
 #ifndef VDISK_H
 #define VDISK_H
